@@ -10,8 +10,20 @@ Music discovery tool that provides recommendations based on selected Lidarr arti
 
 #### Note:
 As of November 2024 changes to the Spotify API prevent its use in this application, see https://github.com/TheWicklowWolf/Lidify/issues/24 for details.  
-This application now exclusively supports Last.fm. To integrate it, log in to your Last.fm account and create an API account at [this page](https://www.last.fm/api/account/create). Then, copy the provided API key and secret into the Docker Compose configuration.  
+Last.fm and ListenBrainz (see below) are supported. To integrate Last.fm, log in to your Last.fm account and create an API account at [this page](https://www.last.fm/api/account/create). Then, copy the provided API key and secret into the Docker Compose configuration.  
 
+
+## Using ListenBrainz (free)
+
+Set `mode=ListenBrainz`. A user token is recommended: create a free account and copy it from https://listenbrainz.org/settings/ into `listenbrainz_token`.
+
+Recommendations use ListenBrainz (similar artists, genres, listen and listener counts), and similar artists come from the experimental ListenBrainz Labs API, which may change.
+
+```yaml
+    environment:
+      - mode=ListenBrainz
+      - listenbrainz_token=<insert>
+```
 
 ## Run using docker-compose
 
@@ -54,7 +66,8 @@ Certain values can be set via environment variables:
 * __app_url__: URL of the application. Defaults to `Random URL`.
 * __last_fm_api_key__: The API key for LastFM. Defaults to ``.
 * __last_fm_api_secret__: The API secret for LastFM. Defaults to ``.
-* __mode__: Mode for discovery (Spotify or LastFM). Defaults to `Spotify`.
+* __listenbrainz_token__: User token for ListenBrainz. Defaults to ``.
+* __mode__: Mode for discovery (Spotify, LastFM or ListenBrainz). Defaults to `Spotify`.
 * __auto_start__: Whether to run automatically at startup. Defaults to `False`.
 * __auto_start_delay__: Delay duration for Auto Start in Seconds (if enabled). Defaults to `60`.
 
