@@ -1,8 +1,10 @@
+import html
 import json
 import time
 import logging
 import os
 import random
+import re
 import string
 import threading
 import urllib.parse
@@ -15,6 +17,89 @@ import musicbrainzngs
 from thefuzz import fuzz
 from unidecode import unidecode
 import pylast
+
+LISTENBRAINZ_API_URL = "https://api.listenbrainz.org/1"
+LISTENBRAINZ_SIMILAR_URL = "https://labs.api.listenbrainz.org/similar-artists/json"
+LISTENBRAINZ_ALGORITHM = "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
+VARIOUS_ARTISTS_MBID = "89ad4ac3-39f7-470e-963a-56509c546377"
+
+
+class ListenBrainzAuthError(Exception):
+    pass
+
+
+class ListenBrainzClient:
+    def __init__(self, token="", user_agent="Lidify"):
+        self.token = (token or "").strip()
+        self.session = requests.Session()
+        self.session.headers["User-Agent"] = user_agent
+
+    def _request(self, method, url, **kwargs):
+        headers = {"Authorization": f"Token {self.token}"} if self.token and url.startswith(LISTENBRAINZ_API_URL) else {}
+        for attempt in range(3):
+            response = self.session.request(method, url, headers=headers, timeout=30, **kwargs)
+            if response.status_code != 429 or attempt == 2:
+                break
+            self._wait_for_rate_limit(response)
+        if response.status_code == 401:
+            raise ListenBrainzAuthError("ListenBrainz token is missing or was rejected - check listenbrainz_token")
+        response.raise_for_status()
+        if response.headers.get("X-RateLimit-Remaining") == "0":
+            self._wait_for_rate_limit(response)
+        return response.json()
+
+    def _wait_for_rate_limit(self, response):
+        try:
+            delay = float(response.headers.get("X-RateLimit-Reset-In", 1))
+        except ValueError:
+            delay = 1
+        time.sleep(min(delay, 60))
+
+    def similar_artists(self, mbid):
+        rows = self._request("GET", LISTENBRAINZ_SIMILAR_URL, params={"artist_mbids": mbid, "algorithm": LISTENBRAINZ_ALGORITHM})
+        excluded = (None, mbid, VARIOUS_ARTISTS_MBID)
+        return [row for row in rows if row.get("name") and row.get("score") is not None and row.get("artist_mbid") not in excluded]
+
+    def artist_metadata(self, mbids):
+        rows = self._request("GET", f"{LISTENBRAINZ_API_URL}/metadata/artist/", params={"artist_mbids": ",".join(mbids), "inc": "tag"})
+        return {row.get("artist_mbid") or row.get("mbid"): row for row in rows}
+
+    def artist_popularity(self, mbids):
+        rows = self._request("POST", f"{LISTENBRAINZ_API_URL}/popularity/artist", json={"artist_mbids": mbids})
+        return {row.get("artist_mbid"): row for row in rows}
+
+    def genres(self, metadata):
+        tags = (metadata.get("tag") or {}).get("artist") or []
+        tags = [tag for tag in tags if tag.get("genre_mbid")] or tags
+        top_tags = sorted(tags, key=lambda tag: tag.get("count", 0), reverse=True)[:5]
+        return ", ".join(tag["tag"].title() for tag in top_tags) or "Unknown Genre"
+
+    def image(self, artist_name, metadata):
+        links = (metadata.get("rels") or {}).values()
+        match = next(filter(None, (re.search(r"deezer\.com/(?:\w\w/)?artist/(\d+)", str(link)) for link in links)), None)
+        if match:
+            artist = self._request("GET", f"https://api.deezer.com/artist/{match.group(1)}")
+        else:
+            results = self._request("GET", "https://api.deezer.com/search/artist", params={"q": artist_name}).get("data")
+            artist = results[0] if results else {}
+        return artist.get("picture_xl") or artist.get("picture_large") or artist.get("picture_medium")
+
+    def biography(self, metadata):
+        wikidata_url = (metadata.get("rels") or {}).get("wikidata")
+        if not wikidata_url:
+            return None
+        params = {"action": "wbgetentities", "ids": wikidata_url.rstrip("/").split("/")[-1], "props": "sitelinks/urls", "sitefilter": "enwiki", "format": "json"}
+        entities = self._request("GET", "https://www.wikidata.org/w/api.php", params=params).get("entities", {})
+        page = next(iter(entities.values()), {}).get("sitelinks", {}).get("enwiki")
+        if not page:
+            return None
+        params = {"action": "query", "prop": "extracts", "exintro": 1, "explaintext": 1, "redirects": 1, "titles": page["title"], "format": "json", "formatversion": 2}
+        pages = self._request("GET", "https://en.wikipedia.org/w/api.php", params=params).get("query", {}).get("pages", [])
+        extract = pages[0].get("extract") if pages else None
+        if not extract:
+            return None
+        paragraphs = "".join(f"<p>{html.escape(line)}</p>" for line in extract.split("\n") if line.strip())
+        return f'{paragraphs}<p><a href="{html.escape(page["url"])}">Read more on Wikipedia</a> (CC BY-SA)</p>'
 
 
 class DataHandler:
@@ -39,6 +124,8 @@ class DataHandler:
         self.recommended_artists = []
         self.lidarr_items = []
         self.cleaned_lidarr_items = []
+        self.full_lidarr_artist_list = []
+        self.listenbrainz_mbids = {}
         self.stop_event = threading.Event()
         self.stop_event.set()
         if not os.path.exists(self.config_folder):
@@ -72,6 +159,7 @@ class DataHandler:
             "app_url": "http://" + "".join(random.choices(string.ascii_lowercase, k=10)) + ".com",
             "last_fm_api_key": "",
             "last_fm_api_secret": "",
+            "listenbrainz_token": "",
             "mode": "Spotify",
             "auto_start": False,
             "auto_start_delay": 60,
@@ -100,6 +188,7 @@ class DataHandler:
         self.app_url = os.environ.get("app_url", "")
         self.last_fm_api_key = os.environ.get("last_fm_api_key", "")
         self.last_fm_api_secret = os.environ.get("last_fm_api_secret", "")
+        self.listenbrainz_token = os.environ.get("listenbrainz_token", "")
         self.mode = os.environ.get("mode", "")
         auto_start = os.environ.get("auto_start", "")
         self.auto_start = auto_start.lower() == "true" if auto_start != "" else ""
@@ -153,6 +242,7 @@ class DataHandler:
             self.new_found_artists_counter = 1
             self.artists_to_use_in_search = []
             self.recommended_artists = []
+            self.listenbrainz_mbids = {}
 
             for item in self.lidarr_items:
                 item_name = item["name"]
@@ -331,6 +421,9 @@ class DataHandler:
             finally:
                 self.search_in_progress_flag = False
 
+        elif self.mode.lower() == "listenbrainz" and self.new_found_artists_counter > 0:
+            self.find_similar_artists_listenbrainz()
+
         elif self.new_found_artists_counter == 0:
             try:
                 self.search_in_progress_flag = True
@@ -344,12 +437,133 @@ class DataHandler:
             finally:
                 self.search_in_progress_flag = False
 
+    def create_listenbrainz_client(self):
+        user_agent = f"{self.app_name}/{self.app_rev} (https://github.com/TheWicklowWolf/Lidify)"
+        return ListenBrainzClient(self.listenbrainz_token, user_agent)
+
+    def get_listenbrainz_mbid(self, artist_name):
+        # Recommendations and Lidarr artists already have an MBID; only search by name as a last resort.
+        if artist_name in self.listenbrainz_mbids:
+            return self.listenbrainz_mbids[artist_name]
+        for artist in self.full_lidarr_artist_list:
+            if unidecode(artist["artistName"], replace_str=" ") == artist_name:
+                return artist.get("foreignArtistId")
+        musicbrainzngs.set_useragent(self.app_name, self.app_rev, self.app_url)
+        return self.get_mbid_from_musicbrainz(artist_name)
+
+    def find_similar_artists_listenbrainz(self):
+        try:
+            self.lidify_logger.info("Searching for new artists via ListenBrainz")
+            self.new_found_artists_counter = 0
+            self.search_in_progress_flag = True
+            random_artists = random.sample(self.artists_to_use_in_search, min(7, len(self.artists_to_use_in_search)))
+
+            lb = self.create_listenbrainz_client()
+            lidarr_mbids = {artist.get("foreignArtistId") for artist in self.full_lidarr_artist_list}
+            errors = []
+            auth_error = None
+
+            for artist_name in random_artists:
+                if self.stop_event.is_set():
+                    break
+                try:
+                    seed_mbid = self.get_listenbrainz_mbid(artist_name)
+                    if not seed_mbid:
+                        self.lidify_logger.info(f"No MusicBrainz ID for '{artist_name}', trying next artist...")
+                        continue
+                    related_artists = lb.similar_artists(seed_mbid)
+                except Exception as e:
+                    errors.append(str(e))
+                    self.lidify_logger.error(f"Error with ListenBrainz on artist - '{artist_name}': {str(e)}")
+                    continue
+
+                recommended_names = {item["Name"] for item in self.recommended_artists}
+                candidates = {}
+                for artist in related_artists:
+                    name = artist["name"]
+                    if artist["artist_mbid"] in lidarr_mbids or unidecode(name).lower() in self.cleaned_lidarr_items or name in recommended_names:
+                        continue
+                    candidates.setdefault(name, artist["artist_mbid"])
+                selected = random.sample(list(candidates.items()), min(30, len(candidates)))
+                if not selected:
+                    continue
+
+                # One request each for the whole batch, to stay within rate limits.
+                mbids = [mbid for _, mbid in selected]
+                details = {"metadata": {}, "popularity": {}}
+                for key, fetch in (("metadata", lb.artist_metadata), ("popularity", lb.artist_popularity)):
+                    try:
+                        details[key] = fetch(mbids)
+                    except Exception as e:
+                        if isinstance(e, ListenBrainzAuthError):
+                            auth_error = str(e)
+                        self.lidify_logger.error(f"ListenBrainz {key} Error: {str(e)}")
+
+                for name, mbid in selected:
+                    if self.stop_event.is_set():
+                        break
+                    metadata = details["metadata"].get(mbid, {})
+                    popularity = details["popularity"].get(mbid, {})
+                    play_count = popularity.get("total_listen_count")
+                    listeners = popularity.get("total_user_count")
+                    try:
+                        img_link = lb.image(name, metadata)
+                    except Exception as e:
+                        img_link = None
+                        self.lidify_logger.error(f"Deezer Error: {str(e)}")
+
+                    exclusive_artist = {
+                        "Name": name,
+                        "Genre": lb.genres(metadata),
+                        "Status": "",
+                        "Img_Link": img_link or "static/lidify.png",
+                        "Popularity": f"Play Count: {'N/A' if play_count is None else self.format_numbers(play_count)}",
+                        "Followers": f"Listeners: {'N/A' if listeners is None else self.format_numbers(listeners)}",
+                    }
+                    self.listenbrainz_mbids[name] = mbid
+                    self.recommended_artists.append(exclusive_artist)
+                    socketio.emit("more_artists_loaded", [exclusive_artist])
+                    self.new_found_artists_counter += 1
+
+            if auth_error:
+                socketio.emit("new_toast_msg", {"title": "ListenBrainz Token", "message": auth_error})
+
+            if self.new_found_artists_counter == 0 and not self.stop_event.is_set():
+                if errors:
+                    socketio.emit("new_toast_msg", {"title": "ListenBrainz Error", "message": errors[-1]})
+                else:
+                    self.lidify_logger.info("Search Exhausted - Try selecting more artists from existing Lidarr library")
+                    socketio.emit("new_toast_msg", {"title": "Search Exhausted", "message": "Try selecting more artists from existing Lidarr library"})
+
+        except Exception as e:
+            self.lidify_logger.error(f"ListenBrainz Error: {str(e)}")
+
+        finally:
+            self.search_in_progress_flag = False
+
+    def preview_listenbrainz(self, artist_name):
+        try:
+            lb = self.create_listenbrainz_client()
+            mbid = self.get_listenbrainz_mbid(artist_name)
+            biography = lb.biography(lb.artist_metadata([mbid]).get(mbid, {})) if mbid else None
+            if biography:
+                preview_info = {"artist_name": artist_name, "biography": biography}
+            else:
+                preview_info = f"No Biography available for: {artist_name}"
+                self.lidify_logger.error(preview_info)
+
+        except Exception as e:
+            preview_info = f"Error retrieving artist bio: {str(e)}"
+            self.lidify_logger.error(preview_info)
+
+        socketio.emit("lastfm_preview", preview_info, room=request.sid)
+
     def add_artists(self, raw_artist_name):
         try:
             artist_name = urllib.parse.unquote(raw_artist_name)
             artist_folder = artist_name.replace("/", " ")
             musicbrainzngs.set_useragent(self.app_name, self.app_rev, self.app_url)
-            mbid = self.get_mbid_from_musicbrainz(artist_name)
+            mbid = self.listenbrainz_mbids.get(artist_name) or self.get_mbid_from_musicbrainz(artist_name)
             if mbid:
                 lidarr_url = f"{self.lidarr_address}/api/v1/artist"
                 headers = {"X-Api-Key": self.lidarr_api_key}
@@ -478,6 +692,7 @@ class DataHandler:
                         "app_url": self.app_url,
                         "last_fm_api_key": self.last_fm_api_key,
                         "last_fm_api_secret": self.last_fm_api_secret,
+                        "listenbrainz_token": self.listenbrainz_token,
                         "mode": self.mode,
                         "auto_start": self.auto_start,
                         "auto_start_delay": self.auto_start_delay,
@@ -491,7 +706,10 @@ class DataHandler:
 
     def preview(self, raw_artist_name):
         artist_name = urllib.parse.unquote(raw_artist_name)
-        if self.mode == "Spotify":
+        if self.mode.lower() == "listenbrainz":
+            self.preview_listenbrainz(artist_name)
+
+        elif self.mode == "Spotify":
             try:
                 preview_info = None
                 sp = spotipy.Spotify(retries=0, auth_manager=SpotifyClientCredentials(client_id=self.spotify_client_id, client_secret=self.spotify_client_secret))
