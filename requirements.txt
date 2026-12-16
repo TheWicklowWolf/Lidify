@@ -9,4 +9,4 @@ musicbrainzngs==0.7.1
 thefuzz==0.22.1
 Unidecode==1.4.0
 pylast==7.0.2
-python-socketio==5.19.0
+python-socketio==5.19.1
